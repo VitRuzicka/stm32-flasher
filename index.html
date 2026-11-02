@@ -1,0 +1,150 @@
+<!doctype html>
+<head>
+  <meta charset="utf-8">
+  <title>Nahrání firmwaru</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Bootstrap CSS -->
+  <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.4.1/css/bootstrap.min.css">
+  <style>
+    body {
+      background-color: rgba(255,255,255,0.8);
+    }
+    .flasher {
+      max-width: 640px;
+      margin: auto;
+    }
+    #log {
+      height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      font-size: 12px;
+    }
+    #progress-box .progress-bar {
+      transition: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="flasher">
+      <h2>Nahrání firmwaru do STM32L051</h2>
+
+      <div id="unsupported" class="alert alert-danger" hidden></div>
+
+      <div class="panel panel-default">
+        <div class="panel-heading">Před nahráním</div>
+        <div class="panel-body">
+          <ol style="padding-left: 20px; margin-bottom: 0;">
+            <li>Připojte ST-Link V2 k MCU: <b>SWDIO → PA13</b>, <b>SWCLK → PA14</b>, <b>GND → GND</b> a MCU napájejte (3,3&nbsp;V).</li>
+            <li>Zavřete OpenOCD a další programy, které ST-Link používají.</li>
+            <li>Nechte BOOT0 v log. 0, aby se po nahrání spustila aplikace.</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="file">Soubor firmwaru (.hex nebo .bin)</label>
+        <input type="file" id="file" accept=".hex,.bin">
+      </div>
+      <div class="form-group" id="address-group" hidden>
+        <label for="address">Adresa pro .bin soubor</label>
+        <input type="text" class="form-control" id="address" value="0x08000000" spellcheck="false">
+      </div>
+
+      <button class="btn btn-primary btn-lg btn-block" id="flash" disabled>Vybrat ST-Link a nahrát</button>
+
+      <div id="progress-box" style="margin-top: 15px;" hidden>
+        <p id="progress-label" style="margin-bottom: 5px;"></p>
+        <div class="progress">
+          <div class="progress-bar" id="progress-bar" role="progressbar" style="width: 0;"></div>
+        </div>
+      </div>
+      <div id="result" class="alert" style="margin-top: 15px;" hidden></div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script type="module">
+    import { parseIntelHex, flashFirmware, STLINK_VID, STLINK_V2_PID } from './stm32_flasher.js';
+
+    const el = (id) => document.getElementById(id);
+    const PHASES = { erase: 'Mazání', write: 'Zápis', verify: 'Ověřování' };
+
+    function log(message) {
+      el('log').textContent += message + '\n';
+      el('log').scrollTop = el('log').scrollHeight;
+    }
+
+    function showResult(kind, message) {
+      el('result').className = 'alert alert-' + kind;
+      el('result').textContent = message;
+      el('result').hidden = false;
+    }
+
+    function progress(phase, done, total) {
+      const percent = Math.round(done / total * 100);
+      el('progress-box').hidden = false;
+      el('progress-label').textContent = `${PHASES[phase]}: ${percent} %`;
+      el('progress-bar').style.width = percent + '%';
+    }
+
+    const isHexFile = (file) => file.name.toLowerCase().endsWith('.hex');
+
+    async function loadChunks(file) {
+      if (isHexFile(file)) return parseIntelHex(await file.text());
+      const text = el('address').value.trim();
+      if (!/^(0x[0-9a-f]+|[0-9]+)$/i.test(text)) throw new Error('Neplatná adresa pro .bin soubor');
+      return [{ address: Number(text), data: new Uint8Array(await file.arrayBuffer()) }];
+    }
+
+    async function run() {
+      const file = el('file').files[0];
+      el('result').hidden = true;
+      el('progress-box').hidden = true;
+      el('log').textContent = '';
+
+      let chunks;
+      let device;
+      try {
+        chunks = await loadChunks(file);
+        device = await navigator.usb.requestDevice({
+          filters: [{ vendorId: STLINK_VID, productId: STLINK_V2_PID }],
+        });
+      } catch (err) {
+        if (err.name === 'NotFoundError') return; // the user closed the device picker
+        showResult('danger', err.message);
+        return;
+      }
+
+      el('flash').disabled = true;
+      try {
+        const result = await flashFirmware(device, chunks, { log, progress });
+        showResult('success', `Firmware nahrán a ověřen (${result.bytes} B).`);
+      } catch (err) {
+        log('CHYBA: ' + err.message);
+        showResult('danger', err.message);
+      } finally {
+        el('flash').disabled = false;
+      }
+    }
+
+    function init() {
+      if (!('usb' in navigator)) {
+        el('unsupported').hidden = false;
+        el('unsupported').textContent = window.isSecureContext
+          ? 'Tento prohlížeč nepodporuje WebUSB. Použijte Chrome nebo Edge na počítači.'
+          : 'WebUSB funguje jen přes HTTPS. Otevřete tuto stránku přes https://.';
+        return;
+      }
+      el('file').addEventListener('change', () => {
+        const file = el('file').files[0];
+        el('flash').disabled = !file;
+        el('address-group').hidden = !file || isHexFile(file);
+      });
+      el('flash').addEventListener('click', run);
+    }
+
+    init();
+  </script>
+</body>
+</html>
