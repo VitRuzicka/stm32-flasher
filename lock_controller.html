@@ -1,0 +1,236 @@
+<!doctype html>
+<head>
+  <meta charset="utf-8">
+  <title>Nahrání firmwaru do řídicí desky zámků (USB DFU)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Bootstrap CSS -->
+  <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.4.1/css/bootstrap.min.css">
+  <style>
+    body {
+      background-color: rgba(255,255,255,0.8);
+    }
+    .flasher {
+      max-width: 640px;
+      margin: auto;
+    }
+    #log {
+      height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      font-size: 12px;
+    }
+    #progress-box .progress-bar {
+      transition: none;
+    }
+    #devices .radio {
+      margin-top: 0;
+    }
+    .file-status {
+      margin-top: 5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="flasher">
+      <h2>Nahrání firmwaru do řídicí desky zámků</h2>
+      <p class="text-muted">Přes USB a bootloader ST v ROM (USB DFU). Zapíše CAN bootloader i aplikaci.</p>
+
+      <div id="unsupported" class="alert alert-danger" hidden></div>
+
+      <div class="panel panel-default">
+        <div class="panel-heading">Před nahráním</div>
+        <div class="panel-body">
+          <ol style="padding-left: 20px; margin-bottom: 0;">
+            <li>Odpojte desku od sběrnice CAN. Bootloader v ROM poslouchá i na CANu.</li>
+            <li>Uveďte MCU do režimu DFU: držte <b>SW3 (BOOT0)</b> a stiskněte reset. Prázdné MCU do něj přejde samo.</li>
+            <li>Připojte desku přes USB. Objeví se jako <b>STM32 BOOTLOADER</b> (0483:df11).</li>
+            <li>Na Windows musí mít zařízení ovladač WinUSB, nainstalujte ho jednou programem Zadig.
+              Na Linuxu je potřeba udev pravidlo. Postup je v README.</li>
+          </ol>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label>Zařízení v režimu DFU</label>
+        <div id="devices"><p class="text-muted">Žádné povolené zařízení není připojené.</p></div>
+        <button class="btn btn-default btn-sm" id="add-device">Přidat zařízení…</button>
+        <button class="btn btn-default btn-sm" id="refresh">Obnovit</button>
+        <p class="help-block">Prohlížeč smí pracovat jen se zařízeními, která jste povolili přes „Přidat zařízení…“.
+          Každý čip se povoluje jednou, desky se rozlišují podle sériového čísla.</p>
+      </div>
+
+      <div class="form-group">
+        <label for="bootloader-file">Bootloader (bootloader.bin), zapíše se na 0x08000000</label>
+        <input type="file" id="bootloader-file" accept=".bin">
+        <div class="file-status" id="bootloader-status"></div>
+      </div>
+      <div class="form-group">
+        <label for="app-file">Aplikace (LOCK_CTRL-SW.bin), zapíše se na 0x08004000</label>
+        <input type="file" id="app-file" accept=".bin">
+        <div class="file-status" id="app-status"></div>
+      </div>
+
+      <button class="btn btn-primary btn-lg btn-block" id="flash" disabled>Smazat flash a nahrát</button>
+
+      <div id="progress-box" style="margin-top: 15px;" hidden>
+        <p id="progress-label" style="margin-bottom: 5px;"></p>
+        <div class="progress">
+          <div class="progress-bar" id="progress-bar" role="progressbar" style="width: 0;"></div>
+        </div>
+      </div>
+      <div id="result" class="alert" style="margin-top: 15px;" hidden></div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      DFU_VID, DFU_PID, describeDevice, isDfuDevice, checkLockControllerImage, flashLockController,
+    } from './stm32_dfu.js';
+
+    const el = (id) => document.getElementById(id);
+    const PHASES = { erase: 'Mazání', write: 'Zápis', verify: 'Ověřování' };
+    const images = { bootloader: null, app: null };
+    let devices = [];
+    let selectedSerial = null;
+    let busy = false;
+
+    function log(message) {
+      el('log').textContent += message + '\n';
+      el('log').scrollTop = el('log').scrollHeight;
+    }
+
+    function showResult(kind, message) {
+      el('result').className = 'alert alert-' + kind;
+      el('result').textContent = message;
+      el('result').hidden = false;
+    }
+
+    function progress(phase, done, total) {
+      const percent = Math.round(done / total * 100);
+      el('progress-box').hidden = false;
+      el('progress-label').textContent = `${PHASES[phase]}: ${percent} %`;
+      el('progress-bar').style.width = percent + '%';
+    }
+
+    const selectedDevice = () => devices.find((device) => (device.serialNumber || '') === selectedSerial);
+
+    function updateButton() {
+      el('flash').disabled = busy || !selectedDevice() || !images.bootloader || !images.app;
+      el('add-device').disabled = busy;
+      el('refresh').disabled = busy;
+    }
+
+    function renderDevices() {
+      const box = el('devices');
+      box.textContent = '';
+      if (devices.length === 0) {
+        box.innerHTML = '<p class="text-muted">Žádné povolené zařízení není připojené.</p>';
+        selectedSerial = null;
+      } else {
+        if (!selectedDevice()) selectedSerial = devices.length === 1 ? (devices[0].serialNumber || '') : null;
+        for (const device of devices) {
+          const info = describeDevice(device);
+          const label = document.createElement('label');
+          const input = document.createElement('input');
+          input.type = 'radio';
+          input.name = 'device';
+          input.checked = info.serial === selectedSerial;
+          input.disabled = busy;
+          input.addEventListener('change', () => { selectedSerial = info.serial; updateButton(); });
+          const size = info.flashSize ? `, flash ${info.flashSize / 1024} kB` : '';
+          label.append(input, ` ${info.product}, s/n `);
+          const serial = document.createElement('code');
+          serial.textContent = info.serial || '(žádné)';
+          label.append(serial, ` (bootloader ${info.version}${size})`);
+          const row = document.createElement('div');
+          row.className = 'radio';
+          row.append(label);
+          box.append(row);
+        }
+      }
+      updateButton();
+    }
+
+    async function refreshDevices() {
+      devices = (await navigator.usb.getDevices()).filter(isDfuDevice);
+      renderDevices();
+    }
+
+    async function addDevice() {
+      try {
+        const device = await navigator.usb.requestDevice({ filters: [{ vendorId: DFU_VID, productId: DFU_PID }] });
+        selectedSerial = device.serialNumber || '';
+      } catch (err) {
+        if (err.name !== 'NotFoundError') showResult('danger', err.message); // NotFoundError: picker closed
+      }
+      await refreshDevices();
+    }
+
+    async function chooseFile(kind) {
+      const file = el(kind + '-file').files[0];
+      const status = el(kind + '-status');
+      images[kind] = null;
+      status.textContent = '';
+      status.className = 'file-status';
+      if (file) {
+        try {
+          const data = new Uint8Array(await file.arrayBuffer());
+          checkLockControllerImage(kind, data);
+          images[kind] = data;
+          status.className = 'file-status text-success';
+          status.textContent = `${file.name}: ${data.length} B, vypadá v pořádku`;
+        } catch (err) {
+          status.className = 'file-status text-danger';
+          status.textContent = err.message;
+        }
+      }
+      updateButton();
+    }
+
+    async function run() {
+      const device = selectedDevice();
+      if (!device) return;
+      el('result').hidden = true;
+      el('progress-box').hidden = true;
+      el('log').textContent = '';
+      busy = true;
+      renderDevices();
+      try {
+        const result = await flashLockController(device, images, { log, progress });
+        showResult('success', `Bootloader a aplikace jsou nahrané a ověřené (${result.bytes} B, s/n ${result.serial}). ` +
+          'Teď desku vypněte a zapněte (odpojte USB i napájení). Čip, který byl prázdný, jinak po resetu ' +
+          'znovu startuje bootloader v ROM. Potom desku vraťte na CAN.');
+      } catch (err) {
+        log('CHYBA: ' + err.message);
+        showResult('danger', err.message);
+      } finally {
+        busy = false;
+        await refreshDevices();
+      }
+    }
+
+    function init() {
+      if (!('usb' in navigator)) {
+        el('unsupported').hidden = false;
+        el('unsupported').textContent = window.isSecureContext
+          ? 'Tento prohlížeč nepodporuje WebUSB. Použijte Chrome nebo Edge na počítači.'
+          : 'WebUSB funguje jen přes HTTPS. Otevřete tuto stránku přes https://.';
+        for (const id of ['add-device', 'refresh', 'flash']) el(id).disabled = true;
+        return;
+      }
+      el('add-device').addEventListener('click', addDevice);
+      el('refresh').addEventListener('click', refreshDevices);
+      el('flash').addEventListener('click', run);
+      el('bootloader-file').addEventListener('change', () => chooseFile('bootloader'));
+      el('app-file').addEventListener('change', () => chooseFile('app'));
+      navigator.usb.addEventListener('connect', () => { if (!busy) refreshDevices(); });
+      navigator.usb.addEventListener('disconnect', () => { if (!busy) refreshDevices(); });
+      refreshDevices();
+    }
+
+    init();
+  </script>
+</body>
+</html>
